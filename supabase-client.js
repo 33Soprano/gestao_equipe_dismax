@@ -54,6 +54,27 @@
     function logWarn(msg) { console.warn("[dxApi]", msg); }
     function q(table) { return client.from(table); }
 
+    function deterministicUuid(seed) {
+        var s = String(seed || "");
+        function fnv(str, init) {
+            var h = init >>> 0;
+            for (var i = 0; i < str.length; i++) {
+                h ^= str.charCodeAt(i);
+                h = Math.imul(h, 16777619) >>> 0;
+            }
+            return h;
+        }
+        var p1 = fnv("a:" + s, 0x811c9dc5);
+        var p2 = fnv("b:" + s, 0x9e3779b9);
+        var p3 = fnv("c:" + s, 0x85ebca6b);
+        var p4 = fnv("d:" + s, 0xc2b2ae35);
+        var hex = function (n) { return ("00000000" + (n >>> 0).toString(16)).slice(-8); };
+        var h1 = hex(p1), h2 = hex(p2), h3 = hex(p3), h4 = hex(p4);
+        return h1 + "-" + h2.slice(0, 4) + "-4" + h2.slice(5, 8) + "-" +
+            ((8 + (parseInt(h3.charAt(0), 16) & 3)).toString(16)) + h3.slice(1, 4) + "-" +
+            h3.slice(4, 8) + h4;
+    }
+
     function checkResult(op, table, r) {
         if (r && r.error) {
             logWarn(op + " " + table + ": " + r.error.message);
@@ -160,7 +181,7 @@
 
             arr(t.subtasks).forEach(function (s, i) {
                 subtarefas.push({
-                    id: t.id + "::s" + i,
+                    id: deterministicUuid(t.id + "::s" + i),
                     task_id: t.id,
                     title: s.t || "",
                     done: !!s.d,
@@ -171,7 +192,7 @@
             arr(t.updates).forEach(function (u, i) {
                 if (!u.a) return;
                 atualizacoes.push({
-                    id: t.id + "::u" + i,
+                    id: deterministicUuid(t.id + "::u" + i),
                     task_id: t.id,
                     author_id: u.a,
                     content: u.x || "",
@@ -180,7 +201,7 @@
             });
         });
 
-        var rotinas = [], execucoes = [];
+        var rotinas = [];
 
         arr(S.routines).forEach(function (r) {
             var ownerId = r.owner || r.creator || (S.members && S.members[0] && S.members[0].id) || null;
@@ -195,17 +216,6 @@
                 day_of_month: r.dom || null,
                 time: r.time || null,
                 since: r.since || null
-            });
-            Object.keys(r.done || {}).forEach(function (iso) {
-                if (r.done[iso]) {
-                    execucoes.push({
-                        id: r.id + "::" + iso,
-                        routine_id: r.id,
-                        execution_date: iso,
-                        completed: true,
-                        completed_at: now
-                    });
-                }
             });
         });
 
@@ -234,11 +244,9 @@
             .then(function () { return doDeleteIn("subtarefas", "task_id", taskIds); })
             .then(function () { return doDeleteIn("atualizacoes_tarefa", "task_id", taskIds); })
             .then(function () { return doDeleteIn("tarefas_responsaveis", "task_id", taskIds); })
-            .then(function () { return doDeleteIn("execucoes_rotina", "routine_id", routineIds); })
             .then(function () { return doInsert("tarefas_responsaveis", tarefasResps); })
             .then(function () { return doInsert("subtarefas", subtarefas); })
             .then(function () { return doInsert("atualizacoes_tarefa", atualizacoes); })
-            .then(function () { return doInsert("execucoes_rotina", execucoes); })
             .then(function () {
                 // Apenas gerentes podem podar registros órfãos globais
                 if (opts.isGerente) {
@@ -257,11 +265,54 @@
             .then(function () { return { ok: true, at: now }; });
     }
 
+    function setRoutineExecution(routineId, executionDate, completed) {
+        if (!client) return Promise.resolve({ skipped: true, offline: true });
+        if (!routineId || !executionDate) return Promise.reject(new Error("Rotina ou data inválida."));
+        var iso = String(executionDate).slice(0, 10);
+        var now = new Date().toISOString();
+
+        return q("execucoes_rotina")
+            .select("id")
+            .eq("routine_id", routineId)
+            .eq("execution_date", iso)
+            .maybeSingle()
+            .then(function (r) {
+                checkResult("select", "execucoes_rotina", r);
+                if (r.data && r.data.id) {
+                    return q("execucoes_rotina")
+                        .update({
+                            completed: !!completed,
+                            completed_at: completed ? now : null
+                        })
+                        .eq("id", r.data.id)
+                        .then(function (r2) { return checkResult("update", "execucoes_rotina", r2); });
+                }
+                if (!completed) return { skipped: true };
+                return q("execucoes_rotina")
+                    .insert({
+                        id: deterministicUuid(routineId + "::" + iso),
+                        routine_id: routineId,
+                        execution_date: iso,
+                        completed: true,
+                        completed_at: now
+                    })
+                    .then(function (r2) { return checkResult("insert", "execucoes_rotina", r2); });
+            })
+            .then(function () {
+                return { ok: true, completed: !!completed, completed_at: completed ? now : null };
+            });
+    }
+
     /* ============================================================
        5. LOAD
        ============================================================ */
+    var lastLoadError = null;
     function load() {
-        if (!client) return Promise.resolve(null);
+        lastLoadError = null;
+        if (!client) {
+            lastLoadError = "Cliente Supabase não inicializado.";
+            return Promise.resolve(null);
+        }
 
         return Promise.all([
             q("quadros").select("*").limit(1).maybeSingle(),
@@ -272,7 +323,7 @@
             q("subtarefas").select("*").order("order_index", { ascending: true }),
             q("atualizacoes_tarefa").select("*").order("created_at", { ascending: true }),
             q("rotinas").select("*"),
-            q("execucoes_rotina").select("*"),
+            q("execucoes_rotina").select("*").order("execution_date", { ascending: false }),
             q("ideias").select("*")
         ]).then(function (results) {
             results.forEach(function (res, idx) {
@@ -304,8 +355,13 @@
             });
 
             var doneByRoutine = {};
+            var doneAtByRoutine = {};
             execs.forEach(function (e) {
-                if (e.completed) (doneByRoutine[e.routine_id] = doneByRoutine[e.routine_id] || {})[e.execution_date] = true;
+                var d = String(e.execution_date || "").slice(0, 10);
+                if (e.completed && d) {
+                    (doneByRoutine[e.routine_id] = doneByRoutine[e.routine_id] || {})[d] = true;
+                    if (e.completed_at) (doneAtByRoutine[e.routine_id] = doneAtByRoutine[e.routine_id] || {})[d] = e.completed_at;
+                }
             });
 
             return {
@@ -341,7 +397,8 @@
                         creator: r.creator_id || "", title: r.title,
                         freq: r.frequency, days: r.days_of_week || [],
                         dom: r.day_of_month || null, time: r.time || "",
-                        since: r.since || "", done: doneByRoutine[r.id] || {}
+                        since: r.since || "", done: doneByRoutine[r.id] || {},
+                        doneAt: doneAtByRoutine[r.id] || {}
                     };
                 }),
                 ideas: ideias.map(function (i) {
@@ -355,7 +412,9 @@
                 savedAt: Date.now()
             };
         }).catch(function (e) {
-            logWarn("load falhou: " + (e && e.message));
+            var msg = (e && (e.message || e.details || String(e))) || "Erro desconhecido";
+            lastLoadError = msg;
+            logWarn("load falhou: " + msg);
             return null;
         });
     }
@@ -390,18 +449,22 @@
     function makeOfflineApi(reason) {
         return {
             publish: function () { return Promise.resolve({ offline: true, reason: reason }); },
+            setRoutineExecution: function () { return Promise.resolve({ offline: true, reason: reason }); },
             load: function () { return Promise.resolve(null); },
             ping: function () { return Promise.resolve(false); },
             selfTest: function () { return Promise.resolve([]); },
+            getLastError: function () { return reason || null; },
             client: null
         };
     }
 
     window.dxApi = {
         publish: publish,
+        setRoutineExecution: setRoutineExecution,
         load: load,
         ping: ping,
         selfTest: selfTest,
+        getLastError: function () { return lastLoadError; },
         client: client
     };
 })();
