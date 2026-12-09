@@ -159,6 +159,7 @@
         });
         stObj.routines.forEach(function (r) {
             if (!r.done) r.done = {};
+            if (!r.doneAt) r.doneAt = {};
             if (!r.creator) r.creator = r.owner || "";
         });
         stObj.members.forEach(function (m) {
@@ -175,13 +176,13 @@
     normalizeState(S);
 
     var U = {
-        view: "tabela", q: "", dept: null, person: null, lateOnly: false,
+        view: "tabela", q: "", dept: null, person: null, lateOnly: false, statuses: [],
         openTask: null, me: "", tipo: "analista", readonly: false,
         rday: null, editR: null, mmZoom: null, mmHideDone: false, mmFull: false,
         updateDraft: {}, subDraft: {},
         popState: null, allowPruneMembers: false
     };
-    try { var su = JSON.parse(sessionStorage.getItem("dx_ui") || "null"); if (su) { U.person = su.person; U.lateOnly = su.lateOnly; U.openTask = su.openTask; U.q = su.q || ""; U.dept = su.dept || null; } } catch (e) { }
+    try { var su = JSON.parse(sessionStorage.getItem("dx_ui") || "null"); if (su) { U.person = su.person; U.lateOnly = su.lateOnly; U.statuses = Array.isArray(su.statuses) ? su.statuses : []; U.openTask = su.openTask; U.q = su.q || ""; U.dept = su.dept || null; } } catch (e) { }
     var h = (location.hash || "").replace("#", "");
     if (VIEWS.some(function (v) { return v.k === h; })) U.view = h;
 
@@ -243,7 +244,7 @@
             setBadge("Salvo neste navegador");
         }
     }
-    function saveUI() { try { sessionStorage.setItem("dx_ui", JSON.stringify({ dept: U.dept, person: U.person, lateOnly: U.lateOnly, openTask: U.openTask, q: U.q })); } catch (e) { } }
+    function saveUI() { try { sessionStorage.setItem("dx_ui", JSON.stringify({ dept: U.dept, person: U.person, lateOnly: U.lateOnly, statuses: U.statuses, openTask: U.openTask, q: U.q })); } catch (e) { } }
     function commit() { scheduleSave(); saveUI(); renderAll(); }
 
     function syncFromRemote() {
@@ -256,6 +257,13 @@
             remote.mm = prevMm;
             normalizeState(remote);
             S = remote;
+            if (U.dept && !grp(U.dept)) U.dept = null;
+            if (U.person && !mem(U.person)) U.person = null;
+            if (Array.isArray(U.statuses) && U.statuses.length) {
+                U.statuses = U.statuses.filter(function (k) { return STATUS.some(function (s) { return s.k === k; }); });
+            } else {
+                U.statuses = [];
+            }
             localSave();
             return true;
         });
@@ -308,7 +316,7 @@
             return true;
         });
     }
-    function filtered() {
+    function filtered(ignoreStatus) {
         var q = U.q.trim().toLowerCase();
         return scoped().filter(function (t) {
             if (q) {
@@ -320,6 +328,7 @@
             }
             if (U.person && ownersOf(t).indexOf(U.person) < 0) return false;
             if (U.lateOnly && !isLate(t)) return false;
+            if (!ignoreStatus && U.view === "tabela" && U.statuses.length && U.statuses.indexOf(t.status) < 0) return false;
             return true;
         });
     }
@@ -348,7 +357,7 @@
     var FS = false;
     function isFs() { return !!(document.fullscreenElement || document.webkitFullscreenElement) || FS; }
     function renderNav() {
-        var visible = filtered();
+        var visible = filtered(true);
         var late = visible.filter(isLate).length;
         $("#tabs").innerHTML = VIEWS.map(function (v) { return '<button class="' + (U.view === v.k ? "on" : "") + '" data-act="view" data-v="' + v.k + '">' + ic(VIEW_ICONS[v.k], 17) + esc(v.l) + (v.k === "painel" && late ? '<span class="g-late">' + late + '</span>' : "") + '</button>'; }).join("");
         $("#headAv").innerHTML = S.members.slice(0, 6).map(function (m) { return av(m, 30); }).join("") + (S.members.length > 6 ? '<span class="av" style="width:30px;height:30px;font-size:11px;background:var(--muted)">+' + (S.members.length - 6) + '</span>' : "");
@@ -378,11 +387,26 @@
         var people = '<div class="pfilter" role="group" aria-label="Filtrar por responsável">' + S.members.map(function (m) { return '<button class="' + (U.person === m.id ? "on" : "") + '" data-act="person" data-id="' + m.id + '" aria-pressed="' + (U.person === m.id) + '">' + av(m, 28) + '</button>'; }).join("") + '</div>';
         var late = scoped().filter(isLate).length;
         var g = U.dept && grp(U.dept);
+        var hasFilter = !!(U.person || U.lateOnly || U.q || U.dept || (U.view === "tabela" && U.statuses.length));
+        var statusBar = "";
+        if (U.view === "tabela") {
+            var base = filtered(true);
+            statusBar = '<div class="sfilter" role="group" aria-label="Filtrar por status">' +
+                '<span class="sfilter-lbl">Status:</span>' +
+                '<button class="chip status-chip' + (!U.statuses.length ? " on-p" : "") + '" data-act="status-all" aria-pressed="' + (!U.statuses.length) + '">Todos <span class="scnt">' + base.length + '</span></button>' +
+                STATUS.map(function (s) {
+                    var n = base.filter(function (t) { return t.status === s.k; }).length;
+                    var on = U.statuses.indexOf(s.k) >= 0;
+                    return '<button class="chip status-chip' + (on ? " on-s" : "") + '" style="--sc:' + s.c + '" data-act="status-filter" data-v="' + s.k + '" aria-pressed="' + on + '"><span class="sdot" style="background:' + s.c + '"></span>' + s.l + ' <span class="scnt">' + n + '</span></button>';
+                }).join("") +
+                '</div>';
+        }
         tb.innerHTML = '<button class="btn primary" data-act="new-task">' + ic("plus", 15) + 'Nova tarefa</button>' +
             (g ? '<button class="chip dept-chip" data-act="dept" data-id="" title="Mostrar todos os departamentos"><span class="dot" style="background:' + g.color + '"></span>' + esc(g.name) + ' ' + ic("x", 13) + '</button>' : "") +
             (U.q ? '<button class="chip dept-chip" data-act="clear-q">Busca: "' + esc(U.q) + '" ' + ic("x", 13) + '</button>' : "") + people +
             '<button class="chip ' + (U.lateOnly ? "on" : "") + '" data-act="late-only">' + ic("alert", 14) + 'Atrasadas (' + late + ')</button>' +
-            ((U.person || U.lateOnly || U.q || U.dept) ? '<button class="chip" data-act="clear">Limpar filtros</button>' : "");
+            (hasFilter ? '<button class="chip" data-act="clear">Limpar filtros</button>' : "") +
+            statusBar;
     }
 
     /* ============================================================
@@ -422,7 +446,7 @@
         S.groups.forEach(function (g) {
             var ts = list.filter(function (t) { return t.groupId === g.id; });
             if (U.dept && g.id !== U.dept) return;
-            if ((U.person || U.lateOnly || U.q) && !ts.length) return;
+            if ((U.person || U.lateOnly || U.q || U.statuses.length) && !ts.length) return;
             var lateN = ts.filter(isLate).length;
             out += '<section class="group" style="--gc:' + g.color + '"><div class="grid ghead"><div class="gtitle">' +
                 '<button class="g-toggle" data-act="toggle-group" data-id="' + g.id + '" aria-label="' + (g.collapsed ? "Expandir" : "Recolher") + '" style="color:' + g.color + '">' + ic(g.collapsed ? "chevr" : "chev", 18) + '</button>' +
@@ -437,8 +461,9 @@
             out += '</section>';
         });
         out += '</div>';
+        var hasFilter = !!(U.person || U.lateOnly || U.q || U.dept || U.statuses.length);
         if (!S.groups.length) out += '<div class="empty">Nenhum departamento cadastrado.' + (isGer ? ' Comece adicionando um departamento abaixo.' : '') + '</div>';
-        else if (!list.length) out += '<div class="empty">' + (U.tipo === "analista" ? "Você ainda não tem tarefas designadas ou criadas." : "Nenhuma tarefa com esses filtros.") + '</div>';
+        else if (!list.length) out += '<div class="empty">' + (U.tipo === "analista" && !hasFilter ? "Você ainda não tem tarefas designadas ou criadas." : "Nenhuma tarefa encontrada com esses filtros.") + '</div>';
         if (isGer) out += '<button class="btn add-group" data-act="add-group">' + ic("plus", 15) + 'Adicionar departamento</button>';
         $("#content").innerHTML = out;
     }
@@ -498,8 +523,9 @@
             list.forEach(function (r) {
                 var gg = grp(r.groupId) || { color: "#c4c4c4", name: "" }, m = mem(r.owner), stt = rStats(r, 30), ok = !!r.done[iso];
                 if (U.editR === r.id) { html += '</div>' + rForm(r) + '<div class="r-wrap">'; return; }
+                var doneTitle = ok && r.doneAt && r.doneAt[iso] ? "Concluída em " + new Date(r.doneAt[iso]).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }) : "Marcar como feita";
                 html += '<div class="r-grid r-row' + (ok ? " done" : "") + '" style="--gc:' + gg.color + '">' +
-                    '<div class="c"><button class="chk' + (ok ? " on" : "") + '" data-act="r-check" data-id="' + r.id + '"' + (future ? " disabled" : "") + ' aria-pressed="' + ok + '" aria-label="Marcar como feita">' + (ok ? ic("check", 16) : "") + '</button></div>' +
+                    '<div class="c"><button class="chk' + (ok ? " on" : "") + '" data-act="r-check" data-id="' + r.id + '"' + (future ? " disabled" : "") + ' aria-pressed="' + ok + '" aria-label="Marcar como feita" title="' + esc(doneTitle) + '">' + (ok ? ic("check", 16) : "") + '</button></div>' +
                     '<div class="c r-time">' + esc(r.time || "—") + '</div>' +
                     '<div class="c title" title="' + esc(gg.name) + '"><span class="r-t">' + esc(r.title) + '</span>' + (rLate(r, iso) ? '<span class="tag late">Atrasada</span>' : "") + '</div>' +
                     '<div class="c" title="' + esc(m ? m.name : "") + '">' + av(m, 32) + '</div>' +
@@ -519,7 +545,7 @@
        ============================================================ */
     var kDragId = null;
     function renderKanban() {
-        var list = filtered();
+        var list = filtered(true);
         $("#content").innerHTML = '<div class="kanban">' + STATUS.map(function (s) {
             var ts = list.filter(function (t) { return t.status === s.k; }).sort(function (a, b) { return (a.due || "9999") < (b.due || "9999") ? -1 : 1; });
             return '<div class="kcol" data-col="' + s.k + '"><div class="kcol-h" style="background:' + s.c + '"><span>' + s.l + '</span><span>' + ts.length + '</span></div><div class="kcol-b">' +
@@ -625,7 +651,7 @@
     }
     function renderMapa() {
         if (!S.mm) S.mm = { d: {}, t: {} };
-        var C = MMC, all = filtered(), list = U.mmHideDone ? all.filter(function (t) { return t.status !== "feito"; }) : all;
+        var C = MMC, all = filtered(true), list = U.mmHideDone ? all.filter(function (t) { return t.status !== "feito"; }) : all;
         var cR = all.filter(function (t) { return mmColor(t) === "red"; }).length, cY = all.filter(function (t) { return mmColor(t) === "yellow"; }).length, cG = all.filter(function (t) { return mmColor(t) === "green"; }).length;
         var filt = U.q || U.person || U.lateOnly;
         var groups = S.groups.filter(function (g) { return (!U.dept || g.id === U.dept) && (!filt || list.some(function (t) { return t.groupId === g.id; })); });
@@ -1077,7 +1103,19 @@
             case "dept": U.dept = el.dataset.id || null; saveUI(); renderAll(); break;
             case "person": U.person = U.person === id ? null : id; saveUI(); renderAll(); break;
             case "late-only": U.lateOnly = !U.lateOnly; saveUI(); renderAll(); break;
-            case "clear": U.person = null; U.lateOnly = false; U.q = ""; U.dept = null; saveUI(); renderAll(); break;
+            case "status-all": U.statuses = []; saveUI(); renderAll(); break;
+            case "status-filter": {
+                var sv = el.dataset.v;
+                if (sv) {
+                    var ix = U.statuses.indexOf(sv);
+                    if (ix >= 0) U.statuses.splice(ix, 1);
+                    else U.statuses.push(sv);
+                    if (U.statuses.length >= STATUS.length) U.statuses = [];
+                    saveUI(); renderAll();
+                }
+                break;
+            }
+            case "clear": U.person = null; U.lateOnly = false; U.q = ""; U.dept = null; U.statuses = []; var si2 = $("#sideSearch"); if (si2) si2.value = ""; saveUI(); renderAll(); break;
             case "clear-q": U.q = ""; var si = $("#sideSearch"); if (si) si.value = ""; saveUI(); renderAll(); break;
             case "logout": if (confirm("Sair da conta?")) { if (window.dxAuth) window.dxAuth.logout(); } break;
 
@@ -1144,7 +1182,35 @@
                 U.editR = "new"; renderRotinas(); break;
             case "r-edit": U.editR = id; renderRotinas(); break;
             case "r-cancel": U.editR = null; renderRotinas(); break;
-            case "r-check": { var r = S.routines.find(function (x) { return x.id === id; }); if (r) { var iso = U.rday || isoToday(); r.done[iso] = !r.done[iso]; commit(); } break; }
+            case "r-check": {
+                var r = S.routines.find(function (x) { return x.id === id; });
+                if (r) {
+                    var iso = U.rday || isoToday();
+                    var nextDone = !r.done[iso];
+                    r.done[iso] = nextDone;
+                    r.doneAt = r.doneAt || {};
+                    if (nextDone) r.doneAt[iso] = new Date().toISOString();
+                    else delete r.doneAt[iso];
+                    localSave();
+                    saveUI();
+                    renderAll();
+                    var curApi = window.dxApi || api;
+                    if (curApi && !U.readonly && typeof curApi.setRoutineExecution === "function") {
+                        setBadge("Salvando…");
+                        curApi.setRoutineExecution(r.id, iso, nextDone).then(function (res) {
+                            if (res && res.offline) setBadge("Salvo neste navegador");
+                            else setBadge("Salvo no Supabase");
+                        }).catch(function (err) {
+                            console.warn("Erro ao salvar execução da rotina:", err);
+                            setBadge("Erro ao salvar rotina");
+                            toast("Erro ao salvar execução da rotina: " + ((err && err.message) || err));
+                        });
+                    } else {
+                        setBadge("Salvo neste navegador");
+                    }
+                }
+                break;
+            }
             case "r-del": if (confirm("Excluir esta rotina?")) { S.routines = S.routines.filter(function (x) { return x.id !== id; }); commit(); } break;
             case "copy-rot": copyToClipboard(rPendText()); break;
             case "copy-cob": copyToClipboard(cobrancaText()); break;
@@ -1368,7 +1434,7 @@
                 var r = S.routines.find(function (x) { return x.id === id; });
                 if (r) Object.assign(r, data);
             } else {
-                S.routines.push(Object.assign({ id: uid(), creator: U.me, since: isoToday(), done: {} }, data));
+                S.routines.push(Object.assign({ id: uid(), creator: U.me, since: isoToday(), done: {}, doneAt: {} }, data));
             }
             U.editR = null;
             commit();
@@ -1456,7 +1522,10 @@
         err.textContent = "";
         btn.disabled = true; btn.textContent = "Entrando…";
 
-        syncFromRemote().then(function () {
+        syncFromRemote().then(function (synced) {
+            if (!synced && currentLoadErr()) {
+                toast("Erro ao carregar tarefas: " + currentLoadErr());
+            }
             var found = S.members.find(function (m) { return (m.email || "").toLowerCase() === email; });
             if (found) {
                 window.dxAuth.save(found);
@@ -1488,6 +1557,11 @@
         });
     }
 
+    function currentLoadErr() {
+        var currentApi = window.dxApi || api;
+        return currentApi && typeof currentApi.getLastError === "function" ? currentApi.getLastError() : null;
+    }
+
     function bootstrap() {
         var saved = window.dxAuth ? window.dxAuth.load() : null;
         if (!saved || !saved.id) {
@@ -1502,7 +1576,11 @@
             enterApp(cachedMember);
             setBadge("Sincronizando…");
             syncFromRemote().then(function (synced) {
-                if (!synced) { setBadge("Modo local"); return; }
+                if (!synced) {
+                    setBadge("Modo local");
+                    if (currentLoadErr()) toast("Falha ao sincronizar: " + currentLoadErr());
+                    return;
+                }
                 var fresh = S.members.find(function (m) { return m.id === saved.id; });
                 if (!fresh) {
                     window.dxAuth.clear();
@@ -1518,7 +1596,10 @@
 
         // Sem cache local: aguarda carregamento remoto antes de abrir
         $("#root").innerHTML = '<div class="login"><div class="login-card"><p>Carregando quadro…</p></div></div>';
-        syncFromRemote().then(function () {
+        syncFromRemote().then(function (synced) {
+            if (!synced && currentLoadErr()) {
+                toast("Erro ao carregar quadro: " + currentLoadErr());
+            }
             var member = S.members.find(function (m) { return m.id === saved.id; });
             if (member) {
                 enterApp(member);
